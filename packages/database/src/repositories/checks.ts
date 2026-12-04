@@ -244,10 +244,17 @@ export async function listChecks(options: {
   const where: Prisma.CheckWhereInput = {};
 
   if (options.inputType) {
-    where.inputType = {
-      equals: options.inputType,
-      mode: 'insensitive',
-    };
+    const itLower = options.inputType.toLowerCase().trim();
+    if (itLower === 'document') {
+      where.inputType = {
+        in: ['document', 'image'],
+      };
+    } else {
+      where.inputType = {
+        equals: options.inputType,
+        mode: 'insensitive',
+      };
+    }
   } else if (options.platform) {
     const pLower = options.platform.toLowerCase().trim();
     if (pLower === 'url' || pLower === 'text' || pLower === 'document') {

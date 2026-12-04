@@ -2,9 +2,29 @@ import zlib from "node:zlib";
 import { sanitizeExtractedText } from "./article.extractor.js";
 import type { ExtractedContent } from "../../orchestrator/orchestrator.types.js";
 import { AppError } from "../../../middleware/error.middleware.js";
+import { llmClient } from "../../orchestrator/llm/llm-client.js";
+import { logger } from "../../../lib/logger.js";
 
 const MAX_FILE_BYTES = 4 * 1024 * 1024; // 4 MB raw file
 const MAX_WORDS = 15000;
+
+const IMAGE_MIME_BY_EXT: Record<string, string> = {
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".webp": "image/webp",
+};
+
+export function isImageExtension(ext: string): boolean {
+  return Object.prototype.hasOwnProperty.call(IMAGE_MIME_BY_EXT, ext.toLowerCase());
+}
+
+export function resolveImageMimeType(ext: string, providedMime?: string): string {
+  if (providedMime && /^image\/(png|jpeg|jpg|webp)$/i.test(providedMime)) {
+    return providedMime.toLowerCase() === "image/jpg" ? "image/jpeg" : providedMime.toLowerCase();
+  }
+  return IMAGE_MIME_BY_EXT[ext.toLowerCase()] || "image/png";
+}
 
 export interface UploadedDocumentInput {
   fileName: string;
@@ -240,5 +260,118 @@ export const documentExtractor = {
         extractedVia: "document-extractor",
       },
     };
+  },
+
+  /**
+   * Ekstraksi asinkron yang mendukung:
+   * - Gambar (.png, .jpg, .jpeg, .webp) melalui Gemini Vision OCR
+   * - PDF hasil scan sebagai fallback otomatis ke Gemini Vision OCR
+   * - Dokumen berbasis teks (.txt, .md, .csv, .docx, .pdf teks, .html)
+   */
+  async extractFromUploadAsync(input: UploadedDocumentInput): Promise<ExtractedContent> {
+    const fileName = (input.fileName || "").trim();
+    if (!fileName) {
+      throw new AppError("VALIDATION_ERROR", "Nama berkas wajib diisi.", 400);
+    }
+
+    const ext = fileName.includes(".")
+      ? fileName.slice(fileName.lastIndexOf(".")).toLowerCase()
+      : "";
+
+    const isImage =
+      isImageExtension(ext) ||
+      Boolean(input.mimeType && /^image\/(png|jpeg|jpg|webp)$/i.test(input.mimeType));
+
+    if (isImage) {
+      if (typeof input.contentBase64 !== "string" || input.contentBase64.trim().length === 0) {
+        throw new AppError("VALIDATION_ERROR", "Konten gambar tidak boleh kosong.", 400);
+      }
+      const cleanBase64 = input.contentBase64.includes(",")
+        ? input.contentBase64.split(",").pop() || ""
+        : input.contentBase64;
+      const buf = Buffer.from(cleanBase64, "base64");
+      if (buf.length > MAX_FILE_BYTES) {
+        throw new AppError("PAYLOAD_TOO_LARGE", "Ukuran gambar melebihi batas maksimal 4 MB.", 413);
+      }
+
+      const resolvedMime = resolveImageMimeType(ext, input.mimeType);
+      let ocrResult: { text: string; provider: string; model: string };
+      try {
+        ocrResult = await llmClient.extractTextFromImage(cleanBase64, resolvedMime);
+      } catch (err: any) {
+        throw new AppError(
+          "OCR_FAILED",
+          err instanceof Error ? err.message : "Gagal membaca teks dari gambar melalui OCR.",
+          422
+        );
+      }
+
+      const cleanedText = sanitizeExtractedText(ocrResult.text);
+      if (cleanedText.length < 5) {
+        throw new AppError(
+          "CONTENT_UNEXTRACTABLE",
+          "Tidak ditemukan teks yang dapat dibaca pada gambar ini. Pastikan gambar jelas dan memuat teks berita/klaim.",
+          422
+        );
+      }
+
+      const words = cleanedText.split(/\s+/).filter(Boolean);
+      const finalText = words.length > MAX_WORDS ? words.slice(0, MAX_WORDS).join(" ") : cleanedText;
+
+      return {
+        text: finalText,
+        title: `Gambar (OCR): ${fileName}`,
+        contentType: "IMAGE",
+        metadata: {
+          fileName,
+          extension: ext,
+          mimeType: resolvedMime,
+          extractedVia: "gemini-vision-ocr",
+          ocrProvider: `${ocrResult.provider} (${ocrResult.model})`,
+        },
+      };
+    }
+
+    // Untuk dokumen non-gambar: coba ekstraksi lokal cepat dulu
+    try {
+      return this.extractFromUpload(input);
+    } catch (err) {
+      // Jika PDF gagal diekstrak lokal (misal PDF hasil scan gambar), coba fallback OCR Vision
+      if (
+        ext === ".pdf" &&
+        err instanceof AppError &&
+        err.code === "CONTENT_UNEXTRACTABLE" &&
+        typeof input.contentBase64 === "string" &&
+        input.contentBase64.trim().length > 0
+      ) {
+        const cleanBase64 = input.contentBase64.includes(",")
+          ? input.contentBase64.split(",").pop() || ""
+          : input.contentBase64;
+        logger.info({ fileName }, "[DocumentExtractor] PDF tanpa teks terdeteksi, mencoba fallback Gemini Vision OCR...");
+        try {
+          const ocrResult = await llmClient.extractTextFromImage(cleanBase64, "application/pdf");
+          const cleanedText = sanitizeExtractedText(ocrResult.text);
+          if (cleanedText.length >= 10) {
+            const words = cleanedText.split(/\s+/).filter(Boolean);
+            const finalText = words.length > MAX_WORDS ? words.slice(0, MAX_WORDS).join(" ") : cleanedText;
+            return {
+              text: finalText,
+              title: `Dokumen PDF (OCR): ${fileName}`,
+              contentType: "DOCUMENT",
+              metadata: {
+                fileName,
+                extension: ext,
+                mimeType: "application/pdf",
+                extractedVia: "gemini-vision-ocr",
+                ocrProvider: `${ocrResult.provider} (${ocrResult.model})`,
+              },
+            };
+          }
+        } catch (ocrErr) {
+          logger.warn({ err: ocrErr, fileName }, "[DocumentExtractor] Fallback OCR untuk PDF scan gagal.");
+        }
+      }
+      throw err;
+    }
   },
 };

@@ -1,6 +1,7 @@
 import zlib from "node:zlib";
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi, afterEach } from "vitest";
 import { documentExtractor } from "../extractors/document.extractor.js";
+import { llmClient } from "../../orchestrator/llm/llm-client.js";
 
 /**
  * Membangun buffer ZIP minimal (DOCX) yang berisi word/document.xml
@@ -83,5 +84,49 @@ describe("documentExtractor", () => {
         contentBase64: Buffer.from("MZ...", "utf8").toString("base64"),
       })
     ).toThrow(/Format berkas/);
+  });
+
+  describe("extractFromUploadAsync (Image OCR & Scanned PDF)", () => {
+    afterEach(() => {
+      vi.restoreAllMocks();
+    });
+
+    it("mengekstrak teks dari gambar .png melalui Gemini Vision OCR", async () => {
+      vi.spyOn(llmClient, "extractTextFromImage").mockResolvedValue({
+        text: "BREAKING NEWS: Pemerintah membantah kabar pembagian uang tunai lewat tautan WhatsApp.",
+        provider: "gemini-vision",
+        model: "gemini-2.5-flash",
+      });
+
+      const fakePngBase64 = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).toString("base64");
+      const res = await documentExtractor.extractFromUploadAsync({
+        fileName: "screenshot-wa.png",
+        mimeType: "image/png",
+        contentBase64: fakePngBase64,
+      });
+
+      expect(res.contentType).toBe("IMAGE");
+      expect(res.title).toContain("screenshot-wa.png");
+      expect(res.text).toContain("BREAKING NEWS");
+      expect(res.metadata?.extractedVia).toBe("gemini-vision-ocr");
+    });
+
+    it("menggunakan fallback OCR Vision saat PDF berupa scan gambar tanpa teks", async () => {
+      vi.spyOn(llmClient, "extractTextFromImage").mockResolvedValue({
+        text: "Surat edaran resmi mengenai jadwal libur nasional tahun 2026.",
+        provider: "gemini-vision",
+        model: "gemini-2.5-flash",
+      });
+
+      const scannedPdf = Buffer.from("%PDF-1.4\n1 0 obj\n<<>>\nendobj\n%%EOF", "latin1");
+      const res = await documentExtractor.extractFromUploadAsync({
+        fileName: "edaran-scan.pdf",
+        contentBase64: scannedPdf.toString("base64"),
+      });
+
+      expect(res.contentType).toBe("DOCUMENT");
+      expect(res.text).toContain("Surat edaran resmi");
+      expect(res.metadata?.extractedVia).toBe("gemini-vision-ocr");
+    });
   });
 });

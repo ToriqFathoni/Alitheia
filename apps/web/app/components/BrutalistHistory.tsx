@@ -12,6 +12,7 @@ const PAGE_SIZE = 20;
 function inputLabel(item: CheckListItem) {
   const type = (item.input_type || "").toLowerCase();
   if (type.includes("text")) return { label: "TEKS", cls: "type-text" };
+  if (type.includes("image")) return { label: "OCR", cls: "type-upload" };
   if (type.includes("doc") || type.includes("upload") || type.includes("file")) {
     return { label: "DOKUMEN", cls: "type-upload" };
   }

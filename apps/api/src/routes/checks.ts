@@ -7,6 +7,7 @@ import {
   updateCheckStatus,
   completeCheck,
   saveAnalysis,
+  saveOcrResult,
   getCheckDetail,
   listChecks,
   deleteCheck,
@@ -131,6 +132,34 @@ async function safeSaveAnalysis(checkId: string, analysis: any, sources: any[]):
       }));
     }
     return null;
+  }
+}
+
+async function safeSaveOcrResult(
+  checkId: string,
+  data: { source: string; fullText: string; provider?: string }
+): Promise<void> {
+  try {
+    await saveOcrResult({
+      checkId,
+      source: data.source,
+      fullText: data.fullText,
+      provider: data.provider,
+    });
+  } catch {
+    const item = inMemoryChecks.get(checkId);
+    if (item) {
+      item.ocrResults.push({
+        id: randomUUID(),
+        checkId,
+        source: data.source,
+        frameTimeSec: null,
+        fullText: data.fullText,
+        blocks: null,
+        provider: data.provider || 'gemini-vision',
+        createdAt: new Date(),
+      });
+    }
   }
 }
 
@@ -710,9 +739,11 @@ router.get(
           (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
         );
         if (inputType) {
-          filtered = filtered.filter(
-            (c) => (c.inputType || '').toLowerCase() === inputType.toLowerCase()
-          );
+          const itLower = inputType.toLowerCase();
+          filtered = filtered.filter((c) => {
+            const ct = (c.inputType || '').toLowerCase();
+            return itLower === 'document' ? ct === 'document' || ct === 'image' : ct === itLower;
+          });
         } else if (platform) {
           const pLower = platform.toLowerCase();
           if (pLower === 'url' || pLower === 'text' || pLower === 'document') {
@@ -856,7 +887,7 @@ router.delete(
 
 /**
  * POST /api/v1/checks/upload
- * Mengunggah dokumen (.txt, .md, .csv, .docx, .pdf berbasis teks) untuk diverifikasi AI
+ * Mengunggah gambar (OCR: .png, .jpg, .jpeg, .webp) atau dokumen (.txt, .md, .csv, .docx, .pdf)
  */
 router.post(
   '/api/v1/checks/upload',
@@ -870,28 +901,47 @@ router.post(
         textContent?: string;
       };
 
-      const extracted = documentExtractor.extractFromUpload({
+      const extracted = await documentExtractor.extractFromUploadAsync({
         fileName: fileName || '',
         mimeType,
         contentBase64,
         textContent,
       });
 
+      const isImageOcr =
+        extracted.contentType === 'IMAGE' ||
+        extracted.metadata?.extractedVia === 'gemini-vision-ocr';
+
       const check = await safeCreateCheck({
         sourceUrl: '',
         normalizedUrl: '',
         inputText: extracted.text,
-        inputType: 'document',
-        platform: 'Document',
+        inputType: extracted.contentType === 'IMAGE' ? 'image' : 'document',
+        platform: extracted.contentType === 'IMAGE' ? 'Image OCR' : 'Document',
       });
 
       await safeAddCheckEvent(check.id, 'download', 'succeeded', `Berkas "${fileName}" berhasil diterima.`);
-      await safeAddCheckEvent(
-        check.id,
-        'extract',
-        'succeeded',
-        `Teks diekstrak dari dokumen (${extracted.text.length} karakter).`
-      );
+
+      if (isImageOcr) {
+        await safeSaveOcrResult(check.id, {
+          source: extracted.contentType === 'IMAGE' ? 'image_upload' : 'pdf_scan_ocr',
+          fullText: extracted.text,
+          provider: String(extracted.metadata?.ocrProvider || 'gemini-vision'),
+        });
+        await safeAddCheckEvent(
+          check.id,
+          'extract',
+          'succeeded',
+          `Teks berhasil dibaca via OCR (${extracted.text.length} karakter).`
+        );
+      } else {
+        await safeAddCheckEvent(
+          check.id,
+          'extract',
+          'succeeded',
+          `Teks diekstrak dari dokumen (${extracted.text.length} karakter).`
+        );
+      }
 
       setImmediate(async () => {
         try {

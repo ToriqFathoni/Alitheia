@@ -387,6 +387,184 @@ export class LlmClient {
   }
 
   /**
+   * Ekstraksi teks OCR dari gambar (PNG/JPG/WEBP) atau PDF hasil scan
+   * menggunakan kemampuan multimodal Gemini Vision (dengan fallback ke 9Router).
+   */
+  public async extractTextFromImage(
+    base64Data: string,
+    mimeType: string
+  ): Promise<{ text: string; provider: string; model: string }> {
+    const ocrPrompt = [
+      "Anda adalah mesin OCR (Optical Character Recognition) yang presisi.",
+      "Tugas Anda: salin SELURUH teks yang terbaca pada gambar atau dokumen ini secara akurat, utuh, dan berurutan dari atas ke bawah.",
+      "Aturan ketat:",
+      "1. Kembalikan HANYA teks yang benar-benar ada di dalam gambar, tanpa komentar pembuka/penutup dan tanpa tanda markdown.",
+      "2. Pertahankan ejaan asli, angka, tanggal, nama akun, judul berita, dan isi percakapan/caption yang tampak.",
+      "3. Jika tidak ada teks yang dapat dibaca sama sekali, kembalikan string kosong.",
+    ].join("\n");
+
+    const geminiKey = this.getGeminiKey();
+    const canTryGemini = Boolean(geminiKey && geminiKey.length > 0) && !this.isGeminiInCooldown();
+
+    if (canTryGemini) {
+      const candidateModels = Array.from(
+        new Set([this.getGeminiModel(), "gemini-2.5-flash", "gemini-3.5-flash-lite"])
+      );
+
+      for (const model of candidateModels) {
+        try {
+          const text = await this.callGeminiVisionOcr(ocrPrompt, base64Data, mimeType, model);
+          this.geminiCooldownUntil = 0;
+          return { text, provider: "gemini-vision", model };
+        } catch (err: any) {
+          const isRateLimit =
+            err?.status === 429 ||
+            String(err?.message || "").includes("429") ||
+            String(err?.message || "").includes("RESOURCE_EXHAUSTED");
+          if (isRateLimit) {
+            const cooldownMs = err?.retryDelayMs ?? this.getCooldownMs();
+            this.geminiCooldownUntil = Date.now() + cooldownMs;
+            logger.warn(
+              { model, cooldownMs },
+              "[LlmClient] Gemini Vision OCR terkena rate limit. Beralih ke 9Router..."
+            );
+            break;
+          }
+          logger.warn(
+            { model, error: err?.message || String(err) },
+            "[LlmClient] Gemini Vision OCR gagal pada model ini, mencoba alternatif..."
+          );
+        }
+      }
+    }
+
+    // Fallback ke 9Router OpenAI-compatible multimodal
+    try {
+      const text = await this.callNineRouterVisionOcr(ocrPrompt, base64Data, mimeType);
+      return { text, provider: "9router-vision", model: this.getNineRouterModel() };
+    } catch (err: any) {
+      logger.error(
+        { error: err?.message || String(err) },
+        "[LlmClient] Seluruh provider Vision OCR gagal merespons."
+      );
+      throw new Error(
+        "Layanan OCR AI sedang tidak tersedia. Pastikan GEMINI_API_KEY aktif dan coba lagi, atau tempel teks secara manual."
+      );
+    }
+  }
+
+  private async callGeminiVisionOcr(
+    prompt: string,
+    base64Data: string,
+    mimeType: string,
+    model: string
+  ): Promise<string> {
+    const geminiKey = this.getGeminiKey();
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+      model
+    )}:generateContent?key=${encodeURIComponent(geminiKey)}`;
+
+    const timeoutMs = Number(process.env["EXTERNAL_TIMEOUT_MS"] ?? env.EXTERNAL_TIMEOUT_MS ?? 30000);
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs > 0 ? timeoutMs : 30000);
+
+    try {
+      const response = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          contents: [
+            {
+              parts: [
+                { text: prompt },
+                {
+                  inline_data: {
+                    mime_type: mimeType,
+                    data: base64Data,
+                  },
+                },
+              ],
+            },
+          ],
+          generationConfig: {
+            temperature: 0,
+          },
+        }),
+        signal: controller.signal,
+      });
+
+      if (!response.ok) {
+        const errorText = await response.text();
+        const errorData = safeJsonParse(errorText);
+        const error: any = new Error(
+          `Gemini Vision HTTP ${response.status}: ${errorData?.error?.message || errorText}`
+        );
+        error.status = response.status;
+        throw error;
+      }
+
+      const data: any = await response.json();
+      const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text;
+      return typeof rawText === "string" ? rawText.trim() : "";
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  private async callNineRouterVisionOcr(
+    prompt: string,
+    base64Data: string,
+    mimeType: string
+  ): Promise<string> {
+    const baseUrl = this.getNineRouterBaseUrl().replace(/\/+$/, "");
+    const url = `${baseUrl}/chat/completions`;
+    const timeoutMs = Number(process.env["EXTERNAL_TIMEOUT_MS"] ?? env.EXTERNAL_TIMEOUT_MS ?? 30000);
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs > 0 ? timeoutMs : 30000);
+
+    const nineRouterKey = this.getNineRouterKey();
+    const headers: Record<string, string> = { "Content-Type": "application/json" };
+    if (nineRouterKey.length > 0) {
+      headers["Authorization"] = `Bearer ${nineRouterKey}`;
+    }
+
+    try {
+      const response = await fetch(url, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          model: this.getNineRouterModel(),
+          temperature: 0,
+          messages: [
+            {
+              role: "user",
+              content: [
+                { type: "text", text: prompt },
+                {
+                  type: "image_url",
+                  image_url: { url: `data:${mimeType};base64,${base64Data}` },
+                },
+              ],
+            },
+          ],
+        }),
+        signal: controller.signal,
+      });
+
+      if (!response.ok) {
+        const errText = await response.text();
+        throw new Error(`9Router Vision HTTP ${response.status}: ${errText}`);
+      }
+
+      const data: any = await response.json();
+      const rawText = data?.choices?.[0]?.message?.content;
+      return typeof rawText === "string" ? rawText.trim() : "";
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /**
    * Membersihkan format markdown code fence dan memvalidasi JSON dengan Zod.
    */
   private parseAndValidate(rawText: string): LlmVerificationOutputDTO {

@@ -169,13 +169,13 @@ export default function BrutalistHome() {
             <div className="intake-card" style={{ background: "var(--coral)" }}>
               <div className="intake-card-heading">
                 <MarkIcon type="upload" />
-                <b>3 · Unggah</b>
+                <b>3 · Unggah (Dokumen & Gambar OCR)</b>
               </div>
               <label htmlFor="check-file" className="intake-upload" style={{ cursor: "pointer" }}>
                 <span className="truncate">
                   {selectedFile
                     ? `${selectedFile.name} (${Math.max(1, Math.round(selectedFile.size / 1024))} KB)`
-                    : "Pilih dokumen (.txt, .md, .csv, .docx, .pdf) — maks 4 MB"}
+                    : "Pilih gambar OCR (.png, .jpg, .webp) atau dokumen (.pdf, .docx, .txt) — maks 4 MB"}
                 </span>
                 <span className="intake-file-button" aria-hidden="true">
                   {selectedFile ? "Ganti" : "Pilih file"}
@@ -183,7 +183,7 @@ export default function BrutalistHome() {
                 <input
                   id="check-file"
                   type="file"
-                  accept=".txt,.md,.csv,.docx,.pdf,.html"
+                  accept=".png,.jpg,.jpeg,.webp,.txt,.md,.csv,.docx,.pdf,.html"
                   onChange={(event) => {
                     const file = event.target.files?.[0] ?? null;
                     setSelectedFile(file);
@@ -193,7 +193,11 @@ export default function BrutalistHome() {
               </label>
               {selectedFile && (
                 <div className="intake-card-meta flex items-center justify-between">
-                  <span>Siap dianalisis sebagai dokumen</span>
+                  <span>
+                    {/\.(png|jpe?g|webp)$/i.test(selectedFile.name) || selectedFile.type.startsWith("image/")
+                      ? "Siap dibaca dengan OCR & diverifikasi"
+                      : "Siap dianalisis sebagai dokumen"}
+                  </span>
                   <button
                     type="button"
                     className="underline font-bold"
